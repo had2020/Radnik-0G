@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -77,16 +78,16 @@ fn save_config(config: &Config) {
 
 // ─── LLM Client ────────────────────────────────────────────────────────────
 
-#[derive(Serialize)]
-struct Message<'a> {
+#[derive(Serialize, Clone)]
+struct Message {
     role: &'static str,
-    content: &'a str,
+    content: String,
 }
 
-#[derive(Serialize)]
-struct ChatPayload<'a> {
+#[derive(Clone, Serialize)]
+struct ChatPayload {
     model: String,
-    messages: Vec<Message<'a>>,
+    messages: Vec<Message>,
     temperature: f32,
     max_tokens: i32,
     stream: bool,
@@ -109,6 +110,7 @@ struct MessageContent {
 }
 
 #[allow(private_interfaces)]
+#[allow(dead_code)]
 /// Make an LLM API call using the loaded config.
 /// Includes a system prompt message at the start of the conversation.
 pub fn llm_response(
@@ -121,11 +123,11 @@ pub fn llm_response(
         messages: vec![
             Message {
                 role: "system",
-                content: &config.system_prompt,
+                content: config.system_prompt.clone(),
             },
             Message {
                 role: "user",
-                content: input,
+                content: input.to_string(),
             },
         ],
         temperature: config.temperature,
@@ -148,6 +150,90 @@ pub fn llm_response(
         .clone())
 }
 
+// ─── Chat Loop ──────────────────────────────────────────────────────────────
+
+/// Build a chat payload with the full conversation history.
+fn build_payload(config: &Config, messages: Vec<Message>) -> ChatPayload {
+    ChatPayload {
+        model: config.model.clone(),
+        messages,
+        temperature: config.temperature,
+        max_tokens: config.max_tokens,
+        stream: false,
+    }
+}
+
+/// Send a chat request including conversation history.
+fn chat_send(
+    config: &Config,
+    client: &reqwest::blocking::Client,
+    conversation: &Vec<Message>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let payload = build_payload(config, conversation.clone());
+    let response = client
+        .post(format!("{}/v1/chat/completions", config.base_url))
+        .json(&payload)
+        .send()?
+        .json::<ChatResponse>()?;
+
+    Ok(response
+        .choices
+        .first()
+        .ok_or("Empty response")?
+        .message
+        .content
+        .clone())
+}
+
+/// Interactive REPL chat loop.
+fn chat_loop(config: &Config, client: reqwest::blocking::Client) {
+    let mut conversation: Vec<Message> = vec![Message {
+        role: "system",
+        content: config.system_prompt.clone(),
+    }];
+
+    println!("\n💬 Chat started (type 'quit' or 'exit' to leave)\n");
+
+    let stdin = std::io::stdin();
+    loop {
+        print!("You: ");
+        io::stdout().flush().unwrap();
+
+        let mut input = String::new();
+        if stdin.read_line(&mut input).is_err() || input.is_empty() {
+            break;
+        }
+
+        let input = input.trim().to_string();
+        if input == "quit" || input == "exit" {
+            println!("\nGoodbye!");
+            break;
+        }
+
+        // Add user message to conversation
+        conversation.push(Message {
+            role: "user",
+            content: input,
+        });
+
+        // Send to LLM
+        let response =
+            chat_send(config, &client, &conversation).expect("Failed to get response from LLM");
+
+        // Clone the response before adding to conversation
+        let response_text = response.clone();
+
+        // Add assistant response to conversation
+        conversation.push(Message {
+            role: "assistant",
+            content: response,
+        });
+
+        println!("\n{}", response_text);
+        println!();
+    }
+}
+
 // ─── Main ───────────────────────────────────────────────────────────────────
 
 fn main() {
@@ -164,6 +250,5 @@ fn main() {
         .build()
         .unwrap();
 
-    let response = llm_response(&config, &client, "Hello, world!").unwrap();
-    println!("{}", response);
+    chat_loop(&config, client);
 }
